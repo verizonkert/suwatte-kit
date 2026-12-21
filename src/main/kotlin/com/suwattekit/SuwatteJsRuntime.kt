@@ -6,10 +6,14 @@ import com.dokar.quickjs.binding.function
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import okhttp3.Headers.Companion.toHeaders
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -29,6 +33,15 @@ import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
+ * Structured exception thrown when a Suwatte extension fails during bootstrap, execution, or timeout.
+ */
+class SuwatteRuntimeException(
+    val sourceId: String,
+    message: String,
+    cause: Throwable? = null
+) : RuntimeException("[$sourceId] $message", cause)
+
+/**
  * Sandboxed QuickJS runtime that executes Suwatte `.stt` JavaScript extension bundles
  * (`SourcePackage`) and exposes a clean Kotlin suspend API over `Delegate`.
  */
@@ -39,21 +52,26 @@ class SuwatteJsRuntime(
     private val objectStore: MutableMap<String, String> = ConcurrentHashMap(),
     private val secureStore: MutableMap<String, String> = ConcurrentHashMap(),
     private val isSafeModeEnabled: Boolean = false,
-    private val webViewBridge: SuwatteWebViewBridge? = null
+    private val webViewBridge: SuwatteWebViewBridge? = null,
+    private val callTimeoutMs: Long = DEFAULT_CALL_TIMEOUT_MS
 ) : Closeable {
 
-    private val vmDispatcher = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "suwatte-qjs-${sourceInfo.id}").apply { isDaemon = true }
-    }.asCoroutineDispatcher()
+    private var executor = newVmExecutor()
+    private var vmDispatcher = executor.asCoroutineDispatcher()
     private val vmMutex = Mutex()
     private var qjsInstance: QuickJs? = null
     private var isBootstrapped = false
+
+    private fun newVmExecutor() = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "suwatte-qjs-${sourceInfo.id}").apply { isDaemon = true }
+    }
 
     override fun close() {
         runCatching { qjsInstance?.close() }
         qjsInstance = null
         isBootstrapped = false
-        vmDispatcher.close()
+        runCatching { vmDispatcher.close() }
+        runCatching { executor.shutdownNow() }
     }
 
     /**
@@ -501,31 +519,72 @@ class SuwatteJsRuntime(
     }
 
     private suspend fun runDelegateCall(callScript: String): String = vmMutex.withLock {
-        withContext(vmDispatcher) {
-            val qjs = ensureBootstrapped()
-            val callDeferred = CompletableDeferred<String>()
-            qjs.function("__sk_resolve") { args ->
-                callDeferred.complete(args.getOrNull(0)?.toString() ?: "null")
-            }
-            qjs.function("__sk_reject") { args ->
-                val msg = args.getOrNull(0)?.toString() ?: "Unknown JS error"
-                callDeferred.completeExceptionally(RuntimeException(msg))
-            }
-            qjs.evaluate<Any?>(
-                """
-                (async () => {
-                    try {
-                        const __res = await ($callScript);
-                        __sk_resolve(__res === undefined || __res === null ? 'null' : String(__res));
-                    } catch (e) {
-                        __sk_reject(e ? ((e.message || String(e)) + "\n" + (e.stack || "")) : "Unknown JS error");
+        val executeBlock: suspend () -> String = {
+            coroutineScope {
+                val job = async(vmDispatcher) {
+                    val qjs = ensureBootstrapped()
+                    val callDeferred = CompletableDeferred<String>()
+                    qjs.function("__sk_resolve") { args ->
+                        callDeferred.complete(args.getOrNull(0)?.toString() ?: "null")
                     }
-                })()
-                """.trimIndent(),
-                asModule = false
-            )
-            callDeferred.await()
+                    qjs.function("__sk_reject") { args ->
+                        val msg = args.getOrNull(0)?.toString() ?: "Unknown JS error"
+                        callDeferred.completeExceptionally(
+                            SuwatteRuntimeException(sourceInfo.id, msg)
+                        )
+                    }
+                    qjs.evaluate<Any?>(
+                        """
+                        (async () => {
+                            try {
+                                const __res = await ($callScript);
+                                __sk_resolve(__res === undefined || __res === null ? 'null' : String(__res));
+                            } catch (e) {
+                                __sk_reject(e ? ((e.message || String(e)) + "\n" + (e.stack || "")) : "Unknown JS error");
+                            }
+                        })()
+                        """.trimIndent(),
+                        asModule = false
+                    )
+                    callDeferred.await()
+                }
+                job.await()
+            }
         }
+
+        try {
+            if (callTimeoutMs > 0L) {
+                withTimeout(callTimeoutMs) { executeBlock() }
+            } else {
+                executeBlock()
+            }
+        } catch (t: TimeoutCancellationException) {
+            // Reset wedged VM & executor so future calls start in a clean QuickJS instance
+            resetVmAfterFailure()
+            throw SuwatteRuntimeException(
+                sourceId = sourceInfo.id,
+                message = "JS execution timed out after ${callTimeoutMs}ms",
+                cause = t
+            )
+        } catch (e: SuwatteRuntimeException) {
+            throw e
+        } catch (t: Throwable) {
+            throw SuwatteRuntimeException(
+                sourceId = sourceInfo.id,
+                message = t.message ?: t::class.simpleName ?: "Unknown runtime error",
+                cause = t
+            )
+        }
+    }
+
+    private fun resetVmAfterFailure() {
+        runCatching { qjsInstance?.close() }
+        qjsInstance = null
+        isBootstrapped = false
+        runCatching { vmDispatcher.close() }
+        runCatching { executor.shutdownNow() }
+        executor = newVmExecutor()
+        vmDispatcher = executor.asCoroutineDispatcher()
     }
 
     private fun stripLeadingDirectives(source: String): String {
@@ -1130,6 +1189,7 @@ class SuwatteJsRuntime(
     }
 
     companion object {
+        const val DEFAULT_CALL_TIMEOUT_MS = 60_000L
         const val DEFAULT_USER_AGENT =
             "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
 

@@ -119,7 +119,21 @@ data class SuwatteCatalogSource(
     val capabilities: List<String> = emptyList(),
     val config: SuwatteSourceConfiguration? = null,
     val repoBaseUrl: String = ""
-)
+) {
+    /**
+     * Returns `true` if this catalog entry targets an execution environment supported by `suwatte-kit`
+     * (`jsc`, `source`, or `webkit`/`webview` when [allowWebView] is `true`) and has a valid ID & script URL.
+     */
+    fun isSupported(allowWebView: Boolean = true): Boolean {
+        if (id.isBlank() || scriptUrl.isBlank()) return false
+        val env = environment.trim().lowercase()
+        return when (env) {
+            "", "jsc", "source", "js" -> true
+            "webkit", "webview", "browser" -> allowWebView
+            else -> false
+        }
+    }
+}
 
 /**
  * Parsed Suwatte repository catalog (`sources.json`).
@@ -131,7 +145,13 @@ data class SuwatteCatalog(
     val listName: String = "",
     val baseUrl: String = "",
     val sources: List<SuwatteCatalogSource> = emptyList()
-)
+) {
+    /**
+     * Returns only the sources in this catalog that are supported by `suwatte-kit`.
+     */
+    fun supportedSources(allowWebView: Boolean = true): List<SuwatteCatalogSource> =
+        sources.filter { it.isSupported(allowWebView) }
+}
 
 /**
  * Represents a locally installed Suwatte `.stt` extension on disk.
@@ -139,7 +159,26 @@ data class SuwatteCatalog(
 data class SuwatteInstalledExtension(
     val source: SuwatteCatalogSource,
     val scriptFile: File,
-    val installedAtMillis: Long
+    val installedAtMillis: Long,
+    val sha256: String? = null
+)
+
+/**
+ * Represents an available update for an installed extension.
+ */
+data class SuwatteExtensionUpdate(
+    val installed: SuwatteInstalledExtension,
+    val remote: SuwatteCatalogSource
+)
+
+/**
+ * Result of validating a `.stt` extension package before or after installation.
+ */
+data class SuwatteValidationResult(
+    val isValid: Boolean,
+    val errors: List<String> = emptyList(),
+    val warnings: List<String> = emptyList(),
+    val sha256: String = ""
 )
 
 /**

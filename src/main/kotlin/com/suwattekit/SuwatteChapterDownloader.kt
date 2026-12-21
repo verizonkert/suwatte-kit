@@ -19,12 +19,14 @@ class SuwatteChapterDownloader(
     /**
      * Downloads all pages for a chapter into [outputDir].
      * Resolves image headers via `runtime.resolveImageRequest(...)` (including `willRequestImage` and `imageReferer`).
+     * When [resume] is `true`, skips pages whose numbered output file already exists and is non-empty.
      */
     fun downloadChapterPages(
         runtime: SuwatteJsRuntime,
         contentId: String,
         chapterId: String,
-        outputDir: File
+        outputDir: File,
+        resume: Boolean = false
     ): Flow<SuwatteDownloadStatus> = flow {
         try {
             val pages = runtime.getChapterPages(contentId, chapterId)
@@ -40,6 +42,12 @@ class SuwatteChapterDownloader(
             emit(SuwatteDownloadStatus.Downloading(0, total, 0f))
 
             pages.forEachIndexed { index, page ->
+                if (resume && findExistingPageFile(outputDir, index) != null) {
+                    val done = index + 1
+                    emit(SuwatteDownloadStatus.Downloading(done, total, done.toFloat() / total.toFloat()))
+                    return@forEachIndexed
+                }
+
                 val b64 = page.b64
                 if (!b64.isNullOrBlank()) {
                     val bytes = Base64.getDecoder().decode(b64)
@@ -100,6 +108,13 @@ class SuwatteChapterDownloader(
             emit(SuwatteDownloadStatus.Error(t))
         }
     }.flowOn(Dispatchers.IO)
+
+    private fun findExistingPageFile(outputDir: File, index: Int): File? {
+        val prefix = (index + 1).toString().padStart(4, '0') + "."
+        return outputDir.listFiles { f ->
+            f.isFile && f.name.startsWith(prefix) && f.length() > 0L
+        }?.firstOrNull()
+    }
 
     private fun pageFileName(index: Int, ext: String): String {
         val padded = (index + 1).toString().padStart(4, '0')
